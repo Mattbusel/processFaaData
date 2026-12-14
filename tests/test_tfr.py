@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -112,3 +113,78 @@ def test_fetch_wfs_polygons_hits_geoserver_with_geojson_output(monkeypatch: pyte
     assert "outputFormat=application%2Fjson" in url or "outputFormat=application/json" in url
     assert "srsname=EPSG%3A4326" in url or "srsname=EPSG:4326" in url
     assert "typeName=TFR%3AV_TFR_LOC" in url or "typeName=TFR:V_TFR_LOC" in url
+
+
+NOW = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
+
+
+def _wfs(*keys: str) -> dict:
+    return {"features": [{"properties": {"NOTAM_KEY": k}} for k in keys]}
+
+
+SCHEDULE = {
+    "6/2194": ("2026-12-14T20:30:00Z", "2026-12-15T03:45:00Z"),  # starts later today
+    "6/1302": ("2026-12-12T13:00:00Z", "2026-12-15T22:00:00Z"),  # in effect
+    "4/9383": (None, None),  # standing security TFR
+    "6/0001": ("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z"),  # over
+}
+
+
+def test_schedule_marks_scheduled_tfrs_as_not_in_effect():
+    out = tfr._enrich_with_schedule(
+        _wfs("6/2194-1-FDC-F", "6/1302-1-FDC-F", "4/9383-2-FDC-F", "6/0001-1-FDC-F"),
+        SCHEDULE,
+        NOW,
+    )
+    rows = {f["properties"]["NOTAM_KEY"]: f["properties"] for f in out["features"]}
+    assert rows["6/2194-1-FDC-F"]["in_effect"] == 0
+    assert rows["6/2194-1-FDC-F"]["effective_utc"] == "2026-12-14T20:30:00Z"
+    assert rows["6/1302-1-FDC-F"]["in_effect"] == 1
+    assert rows["4/9383-2-FDC-F"]["in_effect"] == 1
+    assert rows["6/0001-1-FDC-F"]["in_effect"] == 0
+
+
+def test_schedule_leaves_unknown_notams_null():
+    out = tfr._enrich_with_schedule(_wfs("6/2992-1-FDC-F", ""), SCHEDULE, NOW)
+    for feat in out["features"]:
+        props = feat["properties"]
+        assert props["in_effect"] is None
+        assert props["effective_utc"] is None and props["expires_utc"] is None
+
+
+def test_fetch_schedule_reads_first_area_per_notam_and_survives_errors():
+    feed = {
+        "features": [
+            {
+                "properties": {
+                    "notam_id": "6/2194",
+                    "effective_utc": "2026-12-14T20:30:00Z",
+                    "expires_utc": "2026-12-15T03:45:00Z",
+                }
+            },
+            {
+                "properties": {
+                    "notam_id": "6/2194",
+                    "effective_utc": "2026-12-14T20:30:00Z",
+                    "expires_utc": "2026-12-15T03:45:00Z",
+                }
+            },
+            {"properties": {"notam_id": "4/9383", "effective_utc": None, "expires_utc": None}},
+        ]
+    }
+
+    def ok(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == tfr.TFR_SCHEDULE_URL
+        return httpx.Response(200, json=feed)
+
+    with httpx.Client(transport=httpx.MockTransport(ok)) as client:
+        assert tfr._fetch_schedule(client) == {
+            "6/2194": ("2026-12-14T20:30:00Z", "2026-12-15T03:45:00Z"),
+            "4/9383": (None, None),
+        }
+
+    def down(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(down)) as client:
+        assert tfr._fetch_schedule(client) == {}

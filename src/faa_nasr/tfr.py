@@ -8,8 +8,13 @@ through a separate JSON API.
 
 Output is two layers in `tfrs.sqlite`:
 
-  - `tfrs`         POLYGON  active TFR polygons (joined to the metadata
-                            below by notam_key, where available)
+  - `tfrs`         POLYGON  published TFR polygons, in effect now or
+                            scheduled (joined to the metadata below by
+                            notam_key, where available). The WFS layer also
+                            carries TFRs that have not started yet, so each
+                            row gets `effective_utc`, `expires_utc` and
+                            `in_effect` (1/0, as of the fetch) when the
+                            schedule feed is reachable.
   - `tfrs_no_shape` (attribute-only) TFRs the FAA hasn't published a
                             polygon for yet (newly-issued, polygon pending)
 """
@@ -19,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -30,6 +36,12 @@ TFR_WFS_URL = "https://tfr.faa.gov/geoserver/TFR/ows"
 TFR_LIST_URL = "https://tfr.faa.gov/tfrapi/getTfrList"
 TFR_NOSHAPE_URL = "https://tfr.faa.gov/tfrapi/noShapeTfrList"
 TFR_OUTPUT_DB = "tfrs.sqlite"
+# Neither the WFS layer nor the list API carries a TFR's effective/expiry
+# times; those are only in each NOTAM's detail XML. This feed rebuilds every
+# TFR's detail hourly from tfr.faa.gov (one request instead of one per TFR).
+TFR_SCHEDULE_URL = (
+    "https://github.com/Mattbusel/faa-tfr-geojson/releases/latest/download/tfr.geojson"
+)
 
 
 def fetch(out_dir: Path) -> Path:
@@ -53,8 +65,10 @@ def fetch(out_dir: Path) -> Path:
         polygons = _fetch_wfs_polygons(client)
         tfr_list = _fetch_json(client, TFR_LIST_URL)
         no_shape = _fetch_json(client, TFR_NOSHAPE_URL)
+        schedule = _fetch_schedule(client)
 
     polygons = _enrich_with_tfr_list(polygons, tfr_list)
+    polygons = _enrich_with_schedule(polygons, schedule, datetime.now(UTC))
     geojson_path = cache_dir / "tfrs.geojson"
     geojson_path.write_text(json.dumps(polygons))
 
@@ -117,6 +131,57 @@ def _enrich_with_tfr_list(polygons: dict, tfr_list: list[dict]) -> dict:
                 continue
             props[k] = v
             existing_lower.add(k.lower())
+    return polygons
+
+
+def _fetch_schedule(client: httpx.Client) -> dict[str, tuple[str | None, str | None]]:
+    """NOTAM id -> (effective_utc, expires_utc); empty if the feed is unreachable."""
+    try:
+        resp = client.get(TFR_SCHEDULE_URL)
+        resp.raise_for_status()
+        features = resp.json().get("features", [])
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        _log.info(f"  TFR schedule feed unavailable ({exc}); in_effect left empty")
+        return {}
+    schedule: dict[str, tuple[str | None, str | None]] = {}
+    for feat in features:
+        props = feat.get("properties") or {}
+        notam_id = props.get("notam_id")
+        if notam_id and notam_id not in schedule:
+            schedule[notam_id] = (props.get("effective_utc"), props.get("expires_utc"))
+    return schedule
+
+
+def _parse_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _enrich_with_schedule(
+    polygons: dict, schedule: dict[str, tuple[str | None, str | None]], now: datetime
+) -> dict:
+    """Add `effective_utc`, `expires_utc` and `in_effect` to each WFS feature.
+
+    A TFR with no effective time (standing security TFRs) is in effect until
+    its expiry; one with neither is in effect. Features whose NOTAM is not in
+    the schedule get NULLs rather than a guess.
+    """
+    for feat in polygons.get("features", []):
+        props = feat.setdefault("properties", {})
+        notam_key = props.get("NOTAM_KEY", "")
+        notam_id = notam_key.split("-", 1)[0] if notam_key else ""
+        if notam_id not in schedule:
+            props.update(effective_utc=None, expires_utc=None, in_effect=None)
+            continue
+        effective, expires = schedule[notam_id]
+        start, end = _parse_utc(effective), _parse_utc(expires)
+        in_effect = (start is None or start <= now) and (end is None or now < end)
+        props.update(effective_utc=effective, expires_utc=expires, in_effect=int(in_effect))
     return polygons
 
 
